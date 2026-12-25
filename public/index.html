@@ -251,6 +251,11 @@
   <section class="card" aria-labelledby="trips-h">
     <h2 id="trips-h">Поездки</h2>
     <p class="desc">Указывай каждую поездку отдельной строкой. Страны на русском или английском допустимы — например «Кипр», «Cyprus», «Russia», «ОАЭ».</p>
+    <div class="ticket-panel" id="ticket-panel" data-testid="ticket-panel" aria-live="polite" hidden>
+      <p class="ticket-line"><span id="ticket-line"></span> <button type="button" class="ticket-btn" id="ticket-undo" data-testid="button-ticket-undo" hidden>Отменить</button></p>
+      <ul id="ticket-notes" hidden></ul>
+      <div id="ticket-conflicts"></div>
+    </div>
     <div class="trips-table-wrap">
       <table class="trips" data-testid="trips-table">
         <thead>
@@ -461,6 +466,8 @@
 </div>
 
 <script src="calc.js"></script>
+<script src="airports.js"></script>
+<script src="tickets.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -538,7 +538,25 @@ function validatePayload(p) {
       if (t.day_type !== undefined && t.day_type !== null && !DAY_TYPES.has(t.day_type)) {
         return `trip[${i}].day_type invalid`;
       }
+      if (t.source !== undefined && t.source !== null) {
+        if (t.source !== "ticket") return `trip[${i}].source invalid`;
+        for (const k of ["source_id", "source_sig"]) {
+          if (typeof t[k] !== "string" || t[k].length > 200) return `trip[${i}].${k} invalid`;
+        }
+        if (!t.source_id) return `trip[${i}].source_id invalid`;
+      }
     }
+  }
+  // Decisions about rows from tickets (public/tickets.js). Old drafts do not have it.
+  if (p.tickets !== undefined && p.tickets !== null) {
+    if (typeof p.tickets !== "object" || Array.isArray(p.tickets)) return "tickets must be an object";
+    const { skip, last } = p.tickets;
+    if (skip !== undefined) {
+      if (!skip || typeof skip !== "object" || Array.isArray(skip)) return "tickets.skip must be an object";
+      const entries = Object.entries(skip);
+      if (entries.length > 1000 || entries.some(([k, v]) => k.length > 250 || typeof v !== "string" || v.length > 200)) return "tickets.skip invalid";
+    }
+    if (last !== undefined && (!last || typeof last !== "object" || !Array.isArray(last.ops) || last.ops.length > MAX_TRIPS)) return "tickets.last invalid";
   }
   return null;
 }

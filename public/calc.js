@@ -39,6 +39,7 @@ const COUNTRY_ALIASES = {
   индия: "India", india: "India",
   китай: "China", china: "China",
   япония: "Japan", japan: "Japan",
+  бразилия: "Brasil", brasil: "Brasil", brazil: "Brasil",
 };
 
 // First tax year in which "not tax resident in any other state" is no longer a
@@ -144,6 +145,8 @@ function countSignature(trips, opts) {
 // Returns the joined row, or null when the two rows should stay separate.
 function tryMergeTrips(a, b, opts) {
   if (!a || !b) return null;
+  // A row from a ticket follows its flight, so it is never joined with another row, manual or not.
+  if (a.source === "ticket" || b.source === "ticket") return null;
   const country = normalizeCountry(a.trip_country);
   if (country === "unknown" || country !== normalizeCountry(b.trip_country)) return null;
   if ((a.day_type || "unknown") !== (b.day_type || "unknown")) return null;
@@ -753,5 +756,5 @@ if (typeof window !== "undefined") {
 }
 // Also export for Node-based tests
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { calculateCyprusResidency, SAMPLES, sortTripsByDate, compareTripsByDate, mergeAdjacentTrips, tryMergeTrips, assessNonDom };
+  module.exports = { calculateCyprusResidency, SAMPLES, sortTripsByDate, compareTripsByDate, mergeAdjacentTrips, tryMergeTrips, assessNonDom, normalizeCountry };
 }

@@ -11,6 +11,10 @@
   const resultsSection = $("#results");
   let currentResult = null;
 
+  // Decisions about ticket rows of the loaded year: {skip, last}, see tickets.js. Empty for old drafts.
+  const Tickets = window.CyprusTickets;
+  let ticketState = {};
+
   // -------- Trip rows --------
   let nextRowId = 0;
 
@@ -62,12 +66,37 @@
         </div>
       </td>
     `;
+    if (trip.source === "ticket" && trip.source_id) {
+      tr.dataset.sourceId = trip.source_id;
+      tr.dataset.sourceSig = trip.source_sig || "";
+      const badge = document.createElement("span");
+      badge.className = "ticket-badge";
+      badge.textContent = "из билета";
+      tr.querySelector("td").appendChild(badge);
+      if (/дата ориентировочная$/.test(trip.comment || "")) {
+        badge.after(Object.assign(document.createElement("small"), { className: "ticket-approx", textContent: "выезд ориентировочно" }));
+      }
+    }
     tr.querySelector(".remove-trip").addEventListener("click", () => {
+      const ticket = releaseTicketRow(tr);
       tr.remove();
       if (!tripsBody.querySelector("tr")) makeRow();
+      if (ticket) scheduleAutosave();
     });
     tripsBody.appendChild(tr);
     return tr;
+  }
+
+  // Deleted or edited by hand: the row is no longer driven by its flight, and the flight does not bring it back
+  // until its dates change.
+  function releaseTicketRow(tr) {
+    const id = tr.dataset.sourceId;
+    if (!id) return false;
+    ticketState = { ...ticketState, skip: { ...ticketState.skip, [id]: tr.dataset.sourceSig || "-" } };
+    delete tr.dataset.sourceId;
+    delete tr.dataset.sourceSig;
+    for (const el of tr.querySelectorAll(".ticket-badge, .ticket-approx")) el.remove();
+    return true;
   }
 
   function escapeAttr(s) {
@@ -88,6 +117,7 @@
       date_departure: tr.querySelector(".trip-departure").value.trim(),
       day_type: tr.querySelector(".trip-day-type").value,
       comment: tr.querySelector(".trip-comment").value.trim(),
+      ...(tr.dataset.sourceId ? { source: "ticket", source_id: tr.dataset.sourceId, source_sig: tr.dataset.sourceSig || "" } : {}),
     };
   }
 
@@ -229,6 +259,7 @@
       ...getRootFromUI(),
       settings: getSettingsFromUI(),
       trips: getTripsFromUI(),
+      ...(Object.keys(ticketState).length ? { tickets: ticketState } : {}),
     };
   }
 
@@ -884,8 +915,14 @@
 
   // Trigger autosave whenever the user edits trip rows (inputs/selects inside
   // the body). Delegated so newly added rows are covered.
-  tripsBody.addEventListener("input", () => scheduleAutosave());
+  tripsBody.addEventListener("input", (ev) => {
+    const tr = ev.target.closest("tr");
+    if (tr) releaseTicketRow(tr);
+    scheduleAutosave();
+  });
   tripsBody.addEventListener("change", (ev) => {
+    const tr = ev.target.closest("tr");
+    if (tr) releaseTicketRow(tr);
     // Re-sort as soon as a date field is committed. "change" rather than "input"
     // so half-typed dates do not shuffle the table under the cursor.
     if (ev.target && ev.target.classList && (ev.target.classList.contains("trip-arrival") || ev.target.classList.contains("trip-departure"))) {
@@ -918,6 +955,8 @@
   // the initial load resolves would POST the blank startup form over the stored
   // list and destroy the user's trips.
   let autosaveArmed = false;
+  // The year whose list is in the table. The year field may already show another one.
+  let loadedYear = null;
 
   function getTaxYear() {
     const n = Number($("#tax_year").value);
@@ -927,11 +966,12 @@
   function scheduleAutosave(opts = {}) {
     if (suppressAutosave) return;
     if (!autosaveArmed) return;
-    if (!getTaxYear()) return;
+    if (!getTaxYear() || getTaxYear() !== loadedYear) return;
     if (autosaveTimer) clearTimeout(autosaveTimer);
     const delay = opts.immediate ? 0 : AUTOSAVE_DEBOUNCE_MS;
     autosaveTimer = setTimeout(() => {
       autosaveTimer = null;
+      if (getTaxYear() !== loadedYear) return; // switchYear saves the list under its own year
       const payload = buildPayload();
       const sig = JSON.stringify(payload);
       if (sig === lastAutosaveSig) return;
@@ -989,6 +1029,7 @@
     for (const [k, sel] of Object.entries(settingMap)) {
       if (typeof s[k] === "boolean") $(sel).checked = s[k];
     }
+    ticketState = p.tickets && typeof p.tickets === "object" ? p.tickets : {};
     clearTrips();
     // Server-loaded (or restored) data is sorted, and neighbouring rows of the
     // same country joined, before it is displayed.
@@ -1028,9 +1069,11 @@
         // silently in "ready to autosave" mode so the form looks clean.
         lastAutosaveSig = JSON.stringify(buildPayload());
         autosaveArmed = true;
+        loadedYear = year;
         setCloudStatus("idle", "Автосохранение включено · список хранится на сервере");
         refreshAdvancedPanel();
-        return;
+        syncTickets();
+        return false;
       }
       applyPayloadToUI(data.payload);
       window._suppressScroll = true;
@@ -1038,8 +1081,11 @@
       window._suppressScroll = false;
       lastSavedAt = data.updated_at;
       autosaveArmed = true;
+      loadedYear = year;
       setCloudStatus("ok", `Загружено с сервера · обновлено ${formatStamp(data.updated_at)}`);
       refreshAdvancedPanel();
+      syncTickets();
+      return true;
     } catch (err) {
       setCloudStatus("error", `Сеть недоступна или сервер не отвечает: ${err.message}. Автосохранение приостановлено, чтобы не затереть сохранённый список — обнови страницу.`);
     }
@@ -1048,7 +1094,7 @@
   async function cloudSave(opts = {}) {
     // Keep the table and the payload about to be stored in the same order.
     tidyTripRowsInDom();
-    const payload = buildPayload();
+    const payload = { ...buildPayload(), ...(opts.year ? { tax_year: opts.year } : {}) };
     setCloudStatus("busy", "Сохраняю…");
     try {
       const res = await fetch("/cyprus-denis/api/default-draft", {
@@ -1062,21 +1108,224 @@
         // success must not be built on a stale baseline.
         autosaveArmed = false;
         showLock("Сессия истекла. Введи пароль ещё раз.");
-        return;
+        return false;
       }
       if (!res.ok || !data.ok) {
         setCloudStatus("error", `Ошибка сохранения: ${data.error || res.statusText}`);
-        return;
+        return false;
       }
       lastAutosaveSig = JSON.stringify(payload);
       lastSavedAt = data.updated_at;
       const prefix = opts.autosave ? "Сохранено на сервере" : "Сохранено вручную";
       setCloudStatus("ok", `${prefix} · ${formatStamp(data.updated_at)}`);
       refreshAdvancedPanel();
+      return true;
     } catch (err) {
       setCloudStatus("error", `Ошибка сохранения: сеть недоступна (${err.message})`);
+      return false;
     }
   }
+
+  // Every year has its own list. Choosing another year first saves the unsaved edits of the current one, then opens
+  // the other list. A year without a list starts with the rows that reach into it, for example a stay over New Year.
+  let switching = false;
+  async function switchYear() {
+    const year = getTaxYear();
+    if (switching || !autosaveArmed || loadedYear === null || year === loadedYear) return;
+    if (!year || year < 1900 || year > 2200) return;
+    switching = true;
+    try {
+      if (autosaveTimer) clearTimeout(autosaveTimer);
+      autosaveTimer = null;
+      const previous = loadedYear, current = { ...buildPayload(), tax_year: previous };
+      if (JSON.stringify(current) !== lastAutosaveSig && !(await cloudSave({ autosave: true, year: previous }))) {
+        $("#tax_year").value = String(previous);
+        return;
+      }
+      autosaveArmed = false;
+      loadedYear = null;
+      lastSavedAt = null;
+      hideTicketPanel();
+      const carried = current.trips.filter((t) => Tickets && Tickets.inYear(t, year));
+      const { skip } = ticketState;
+      applyPayloadToUI({ ...current, tax_year: year, trips: carried, tickets: skip ? { skip } : undefined });
+      window._suppressScroll = true;
+      runCalc();
+      window._suppressScroll = false;
+      const found = await cloudLoad();
+      if (found === false && carried.length) {
+        lastAutosaveSig = "";
+        scheduleAutosave();
+      }
+    } finally {
+      switching = false;
+    }
+    if (autosaveArmed && getTaxYear() !== loadedYear) switchYear();
+  }
+
+  // -------- Stays from tickets (life.schedule) --------
+  //
+  // On opening, the flights saved in life.schedule become rows of the journal by themselves (rules in tickets.js).
+  // The answer is read from the same address with the owner's own session. Anything but a complete correct answer
+  // changes nothing. Only this app has it: another calculator built from the same code has another path.
+  const TICKETS_API = "/life-schedule/api/ticket-flights?year=";
+  const ticketsHere = Boolean(Tickets) && window.location.pathname.startsWith("/cyprus-denis");
+  let ticketRun = 0, shownConflicts = [], shownNotes = [];
+
+  function hideTicketPanel() {
+    ticketRun++;
+    $("#ticket-panel")?.setAttribute("hidden", "");
+  }
+
+  async function readTickets(year) {
+    const years = [year - 2, year - 1, year, year + 1, year + 2];
+    const answers = await Promise.all(years.map(async (y) => {
+      let res;
+      try {
+        res = await fetch(TICKETS_API + y, { headers: { "Accept": "application/json" }, cache: "no-store" });
+      } catch (_) { throw new Error("нет связи"); }
+      if (res.status === 401 || res.status === 403) throw new Error("войди в life.schedule");
+      if (!res.ok) throw new Error("life.schedule не отвечает");
+      return { year: y, data: await res.json().catch(() => null) };
+    }));
+    const feed = Tickets.readFeed(answers);
+    if (!feed) throw new Error("ответ life.schedule не распознан");
+    return feed;
+  }
+
+  // Waits until no field of the table is being edited, so that a row is never replaced under the cursor.
+  const tableFree = () => new Promise((resolve) => {
+    const check = () => (tripsBody.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)
+      ? tripsBody.addEventListener("focusout", () => setTimeout(check), { once: true }) : resolve());
+    check();
+  });
+
+  function showTrips(trips) {
+    suppressAutosave = true;
+    clearTrips();
+    for (const t of trips) makeRow(t);
+    if (!trips.length) makeRow();
+    window._suppressScroll = true;
+    runCalc();
+    window._suppressScroll = false;
+    suppressAutosave = false;
+  }
+
+  async function syncTickets() {
+    if (!ticketsHere) return;
+    const run = ++ticketRun, year = loadedYear;
+    const current = () => run === ticketRun && autosaveArmed && loadedYear === year && getTaxYear() === year;
+    let built;
+    try {
+      built = Tickets.buildStays(await readTickets(year));
+    } catch (err) {
+      if (current()) renderTickets({ error: `Билеты не прочитаны: ${err.message}. Журнал не изменён.` });
+      return;
+    }
+    await tableFree();
+    if (!current()) return;
+    const result = Tickets.reconcile(getTripsFromUI(), ticketState, built, year);
+    if (result.ops.length) {
+      ticketState = Tickets.remember(ticketState, result, new Date().toISOString());
+      showTrips(result.trips);
+      scheduleAutosave({ immediate: true });
+    }
+    shownNotes = built.notes;
+    shownConflicts = result.conflicts;
+    renderTickets();
+    if (built.incomplete) return;
+    const root = buildPayload(), skip = ticketState.skip || {}, other = [];
+    for (const y of [year - 1, year + 1]) {
+      try {
+        if (await syncOtherYear(y, built, root, skip)) other.push(`Журнал ${y} тоже обновлён по билетам.`);
+      } catch (err) {
+        other.push(`Журнал ${y} по билетам не обновлён: ${err.message}.`);
+      }
+    }
+    if (current() && other.length) {
+      shownNotes = shownNotes.concat(other);
+      renderTickets();
+    }
+  }
+
+  // A stay over New Year belongs to both lists, with its full dates. The neighbouring list is read, compared and
+  // written only when something changed; what needs a decision waits until that year is opened.
+  async function syncOtherYear(year, built, root, skip) {
+    const res = await fetch(`/cyprus-denis/api/default-draft?tax_year=${year}`, { headers: { "Accept": "application/json" } });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error("список не прочитан");
+    if (!data.found && !built.stays.some((s) => Tickets.touches(s.arrival, s.departure, year))) return false;
+    const payload = data.found ? data.payload : { ...root, tax_year: year, trips: root.trips.filter((t) => Tickets.inYear(t, year)), tickets: undefined };
+    if (!payload || !Array.isArray(payload.trips || [])) throw new Error("список не распознан");
+    const state = payload.tickets || {};
+    const result = Tickets.reconcile(payload.trips, { ...state, skip: { ...skip, ...state.skip } }, built, year);
+    if (!result.ops.length && (data.found || !payload.trips.length)) return false;
+    const next = { ...payload, trips: result.trips }, tickets = Tickets.remember(state, result, new Date().toISOString());
+    if (Object.keys(tickets).length) next.tickets = tickets;
+    const saved = await fetch("/cyprus-denis/api/default-draft", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({ payload: next }),
+    });
+    if (!saved.ok) throw new Error("не удалось сохранить");
+    return true;
+  }
+
+  function renderTickets({ error = "", message = "" } = {}) {
+    const panel = $("#ticket-panel");
+    if (!panel) return;
+    const last = ticketState.last, notes = error ? [] : [...new Set(shownNotes)], conflicts = error ? [] : shownConflicts;
+    $("#ticket-line").textContent = error || message || (last
+      ? `Из билетов: добавлено ${last.added}, обновлено ${last.updated}${last.removed ? `, убрано ${last.removed}` : ""} · ${formatStamp(last.at)}`
+      : conflicts.length ? "Из билетов: нужно твоё решение" : "Из билетов: изменений нет");
+    $("#ticket-undo").toggleAttribute("hidden", Boolean(error) || !last);
+    $("#ticket-notes").replaceChildren(...notes.map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+    $("#ticket-notes").toggleAttribute("hidden", !notes.length);
+    $("#ticket-conflicts").replaceChildren(...conflicts.map(conflictNode));
+    panel.toggleAttribute("hidden", !(error || message || last || notes.length || conflicts.length));
+  }
+
+  const rowText = (t) => `${t.trip_country} ${[t.date_arrival, t.date_departure].map((d) => d.split("-").reverse().join(".") || "?").join(" – ")}`;
+  function conflictNode(c) {
+    const box = document.createElement("div"), text = document.createElement("p"), result = document.createElement("small");
+    box.className = "ticket-conflict";
+    box.setAttribute("data-testid", "ticket-conflict");
+    text.textContent = c.text;
+    result.textContent = `Если взять из билета, будет: ${c.after.map(rowText).join("; ")}.`;
+    box.append(text, result);
+    for (const [label, take] of [["Взять из билета", true], ["Оставить", false]]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ticket-btn";
+      btn.textContent = label;
+      btn.addEventListener("click", () => decide(c, take));
+      box.append(btn);
+    }
+    return box;
+  }
+
+  function decide(c, take) {
+    if (!autosaveArmed || loadedYear !== getTaxYear()) return;
+    if (take) {
+      const trips = Tickets.replaceRows(getTripsFromUI(), c.before, c.after);
+      if (!trips) return renderTickets({ message: "Эта строка уже изменена. Обнови страницу, чтобы сравнить заново." });
+      ticketState = { ...ticketState, last: { at: new Date().toISOString(), added: 0, updated: 1, removed: 0, ops: [{ before: c.before, after: c.after, skip: c.skip }] } };
+      showTrips(trips);
+    } else ticketState = { ...ticketState, skip: { ...ticketState.skip, ...c.skip } };
+    shownConflicts = shownConflicts.filter((x) => x !== c);
+    scheduleAutosave({ immediate: true });
+    renderTickets();
+  }
+
+  $("#ticket-undo")?.addEventListener("click", () => {
+    if (!autosaveArmed || !ticketState.last || loadedYear !== getTaxYear()) return;
+    const undone = Tickets.undo(getTripsFromUI(), ticketState);
+    ticketState = undone.state;
+    shownConflicts = [];
+    showTrips(undone.trips);
+    scheduleAutosave({ immediate: true });
+    renderTickets({ message: undone.missed ? "Отменено всё, кроме строк, которые ты уже изменил сам." : "Изменение по билетам отменено." });
+  });
 
   // Clears the shared list. Deliberately a normal save of an empty payload
   // rather than a delete: the server archives the outgoing list first, so this
@@ -1086,6 +1335,9 @@
       return;
     }
     suppressAutosave = true;
+    for (const tr of tripsBody.querySelectorAll("tr")) releaseTicketRow(tr);
+    if (ticketState.last) ticketState = { skip: ticketState.skip || {} };
+    hideTicketPanel();
     clearTrips();
     makeRow();
     resetTripDayCells();
@@ -1245,6 +1497,7 @@
         setCloudStatus("error", `Не удалось восстановить версию: ${data.error || res.statusText}`);
         return;
       }
+      const shown = getTripsFromUI().filter((t) => t.source === "ticket");
       // applyPayloadToUI resyncs the autosave baseline, so hydrating the
       // restored draft does not immediately POST it straight back.
       applyPayloadToUI(data.payload);
@@ -1255,6 +1508,15 @@
       // The restore round-trip proves what the server holds, so autosave is
       // safe to arm even if the initial load had failed.
       autosaveArmed = true;
+      loadedYear = year;
+      hideTicketPanel();
+      // Choosing an older version is a decision too: the ticket rows it does not have stay away until the flight changes.
+      const kept = new Set(getTripsFromUI().map((t) => t.source_id));
+      const dropped = shown.filter((t) => !kept.has(t.source_id) && ticketState.skip?.[t.source_id] !== t.source_sig);
+      if (dropped.length) {
+        ticketState = { ...ticketState, skip: { ...ticketState.skip, ...Object.fromEntries(dropped.map((t) => [t.source_id, t.source_sig])) } };
+        scheduleAutosave({ immediate: true });
+      }
       setCloudStatus("ok", `Восстановлена версия от ${whenLabel} · сохранено ${formatStamp(data.updated_at)}`);
       refreshAdvancedPanel();
     } catch (err) {
@@ -1412,6 +1674,7 @@
   }
 
   $("#tax_year")?.addEventListener("input", refreshAdvancedPanel);
+  $("#tax_year")?.addEventListener("change", switchYear);
 
   // Initial state: one empty row, then load the shared list.
   makeRow();
