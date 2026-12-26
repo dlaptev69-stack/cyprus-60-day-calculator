@@ -99,8 +99,14 @@ function buildStays(trips, today = cyprusToday(), countryOf = lookup) {
     const next = live[j], route = `${entry.no} ${entry.from} → ${entry.to} ${ru(day(entry.arr))}`;
     const arrived = day(entry.arr);
     const stay = { id: entry.id, country: entry.b, arrival: arrived, from: home, left };
+    // Back where the event began: the next ticket is not a return.
+    const first = live.find((l) => l.trip === entry.trip), back = Boolean(first && first !== entry && first.a === entry.b);
+    // A flight of another event long after this one has ended, and not a way home, says nothing about when this stay ended.
+    let k = j;
+    while (live[k + 1] && live[k + 1].a === live[k].b && live[k + 1].depAt - live[k].arrAt < LAYOVER) k++;
+    const far = Boolean(next && !back && next.a === entry.b && next.trip !== entry.trip && live[k].b !== home && days(entry.trip.end, day(next.dep)) > JOIN_DAYS);
     if (next && next.a === entry.b && next.b === null) { held.add(entry.id); continue; }
-    if (next && next.a === entry.b) {
+    if (next && next.a === entry.b && !far) {
       if (next.depAt < entry.arrAt) { held.add(entry.id); notes.push(`${route}: следующий рейс ${next.no} вылетает раньше прилёта, проверь даты.`); continue; }
       if (next.depAt - entry.arrAt < LAYOVER) continue;
       stay.departure = day(next.dep);
@@ -110,16 +116,15 @@ function buildStays(trips, today = cyprusToday(), countryOf = lookup) {
       const lost = off.find((l) => l.from === entry.to && l.depAt >= entry.arrAt && l.depAt - entry.arrAt < LAYOVER);
       if (lost) { held.add(entry.id); notes.push(`${route}: рейс ${lost.no} отменён, пересадка осталась без продолжения.`); continue; }
       if (next && next.a === null) { held.add(entry.id); continue; }
-      if (next) notes.push(`${route}: цепочка разорвана, следующий вылет ${next.no} уже из другой страны (${next.a}). Не хватает рейса.`);
+      if (far) notes.push(`${route}: поездка кончается ${ru(entry.trip.end)}, а следующий вылет ${next.no} только ${ru(day(next.dep))}. Дата выезда не поставлена, нужен билет.`);
+      else if (next) notes.push(`${route}: цепочка разорвана, следующий вылет ${next.no} уже из другой страны (${next.a}). Не хватает рейса.`);
       // The next flight has already left from another country: the stay ended before it, nobody knows when.
-      if (next && day(next.dep) <= today) {
+      if (next && !far && day(next.dep) <= today) {
         held.add(entry.id);
         notes.push(`${route}: дату выезда определить нельзя, период по билету не добавлен.`);
         continue;
       }
-      // Back where the event began: the next ticket is not a return.
-      const first = live.find((l) => l.trip === entry.trip);
-      stay.back = Boolean(first && first !== entry && first.a === entry.b);
+      stay.back = back;
       stay.open = true;
       stay.departure = "";
       stay.comment = `рейс ${entry.no}; ${stay.back ? NO_NEXT : NO_RETURN}`;

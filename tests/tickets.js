@@ -54,6 +54,17 @@ console.log("\nStays from flights:");
   check("a domestic flight does not split or start a stay", b.stays[0].arrival === "2031-03-01" && b.stays[0].departure === "2031-03-20" && b.stays[0].from === "Russia", b.stays);
   b = build(ev("e", "2031-03-01", "2031-03-05", OUT), ev("f", "2031-03-18", "2031-03-20", BACK));
   check("the return in another event ends the stay", b.stays[0].departure === "2031-03-20" && !b.stays[0].open, b.stays);
+  const later = (day) => `ZZ-5 LCA ${day}T15:00 IST ${day}T17:00`;
+  b = build(ev("e", "2031-03-01", "2031-03-20", OUT), ev("n", "2031-05-10", "2031-05-15", later("2031-05-10")));
+  check("a flight of a later event is not the end of this stay", b.stays[0].open && b.stays[0].departure === "" && /кончается 20\.03\.2031.*10\.05\.2031/.test(b.notes.join(" ")), [b.stays, b.notes]);
+  b = T.buildStays([ev("e", "2031-03-01", "2031-03-20", OUT), ev("n", "2031-05-10", "2031-05-15", later("2031-05-10"))], "2031-03-05");
+  check("the same before that flight has left", b.stays[0].open && b.stays[0].country === "Cyprus", b.stays);
+  b = build(ev("e", "2031-03-01", "2031-03-20", OUT), ev("n", "2031-03-24", "2031-03-30", later("2031-03-24")));
+  check("a flight of the next event within a week ends the stay", b.stays[0].departure === "2031-03-24" && !b.stays[0].open, b.stays);
+  b = build(ev("e", "2031-03-01", "2031-03-20", OUT, BACK), ev("n", "2031-05-10", "2031-05-15", "ZZ-6 SVO 2031-05-10T10:00 IST 2031-05-10T14:00"));
+  check("home lasts until the next departure from home", brief(b).includes("Russia 2031-03-20 2031-05-10"), brief(b));
+  b = build(ev("e", "2031-03-01", "2031-03-05", OUT), ev("f", "2031-04-18", "2031-04-20", "ZZ-8 LCA 2031-04-18T10:00 IST 2031-04-18T12:00", "ZZ-9 IST 2031-04-18T15:00 SVO 2031-04-18T19:00"));
+  check("a later way home with a connection ends the stay", b.stays[0].departure === "2031-04-18" && !b.stays[0].open, b.stays);
   b = build(ev("e", "2031-12-25", "2032-02-05", "ZZ-1 SVO 2031-12-25T10:00 LCA 2031-12-25T14:00", "ZZ-2 LCA 2032-02-05T10:00 SVO 2032-02-05T14:00"));
   check("a stay over New Year keeps its full dates", brief(b).startsWith("Cyprus 2031-12-25 2032-02-05;") && !b.stays[0].open);
 
