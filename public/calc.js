@@ -268,6 +268,18 @@ function assessNonDom(input, residencyStatus) {
   };
 }
 
+// The calendar date in Cyprus: open stays are counted up to it.
+function cyprusToday(now = new Date()) {
+  const part = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Nicosia", year: "numeric", month: "2-digit", day: "2-digit" })
+    .formatToParts(now).map((x) => [x.type, x.value]));
+  return `${part.year}-${part.month}-${part.day}`;
+}
+
+// A row from a ticket without the next ticket: the arrival is known, the departure is not. A row written by hand
+// with an empty departure is still an incomplete row.
+const isOpenTicket = (t) => Boolean(t && t.source === "ticket" && t.source_id && tripDateKey(t.date_arrival) && !t.date_departure);
+
+// input.today (YYYY-MM-DD, date in Cyprus) limits open stays only; without it the current date is taken.
 function calculateCyprusResidency(input) {
   const settings = {
     arrival_day_counts_for_cyprus: true,
@@ -314,6 +326,8 @@ function calculateCyprusResidency(input) {
   const yearStart = parseDate(settings.calendar_year_start || `${taxYear}-01-01`);
   const yearEnd = parseDate(settings.calendar_year_end || `${taxYear}-12-31`);
 
+  const today = parseDate(input.today) || parseDate(cyprusToday());
+
   const normalizedTrips = trips.map((trip, index) => {
     const country = normalizeCountry(trip.trip_country);
     const arrival = parseDate(trip.date_arrival);
@@ -329,17 +343,19 @@ function calculateCyprusResidency(input) {
       comment: trip.comment || "",
       arrival,
       departure,
+      open: isOpenTicket(trip),
       valid: true,
     };
 
     for (const field of ["trip_country", "date_arrival", "date_departure", "day_type"]) {
+      if (period.open && field === "date_departure") continue;
       if (trip[field] === undefined || trip[field] === null || trip[field] === "") {
         period.valid = false;
         errors.push({ type: "missing_required_field", trip_index: index, field });
       }
     }
 
-    if (!arrival || !departure) {
+    if (!arrival || (!departure && !period.open)) {
       period.valid = false;
       errors.push({
         type: "invalid_date_format",
@@ -347,7 +363,7 @@ function calculateCyprusResidency(input) {
         arrival: trip.date_arrival,
         departure: trip.date_departure,
       });
-    } else if (departure < arrival) {
+    } else if (!period.open && departure < arrival) {
       period.valid = false;
       errors.push({
         type: "departure_before_arrival",
@@ -378,7 +394,7 @@ function calculateCyprusResidency(input) {
       disputedPeriods.push(toPublicPeriod(period, "unknown_day_type"));
     }
 
-    if (country === "Cyprus" && (!arrival || !departure)) {
+    if (country === "Cyprus" && (!arrival || (!departure && !period.open))) {
       warnings.push({ type: "incomplete_cyprus_data", trip_index: index });
     }
 
@@ -387,10 +403,26 @@ function calculateCyprusResidency(input) {
 
   const validTrips = normalizedTrips.filter((trip) => trip.valid);
 
+  // An open stay lasts until the next row begins (that day is then its day of departure), otherwise through today,
+  // but not beyond the tax year.
+  for (const trip of validTrips.filter((t) => t.open)) {
+    const next = validTrips.find((t) => t !== trip && (t.arrival > trip.arrival ||
+      (+t.arrival === +trip.arrival && (t.open ? t.index > trip.index : t.departure > trip.arrival))));
+    const limit = minDate(today, yearEnd);
+    trip.last = limit;
+    trip.departure = next ? next.arrival : null;
+    if (trip.arrival > today) trip.open_until = "future";
+    else if (next && next.arrival <= limit) trip.open_until = "next";
+    else trip.open_until = today > yearEnd ? "year_end" : "today";
+    trip.counted_to = trip.open_until === "future" ? null : formatDate(trip.open_until === "next" ? next.arrival : limit);
+  }
+  const openInfo = (t) => (t.open ? { open_until: t.open_until, counted_to: t.counted_to } : {});
+
   const sameDayDepartureReturnDates = new Set();
   for (const left of validTrips.filter((t) => t.trip_country === "Cyprus")) {
     for (const ret of validTrips.filter((t) => t.trip_country === "Cyprus")) {
-      if (left.index !== ret.index && formatDate(left.departure) === formatDate(ret.arrival)) {
+      // Nobody left on the day an open stay is continued by another row.
+      if (!left.open && left.index !== ret.index && formatDate(left.departure) === formatDate(ret.arrival)) {
         sameDayDepartureReturnDates.add(formatDate(left.departure));
       }
     }
@@ -401,14 +433,14 @@ function calculateCyprusResidency(input) {
   for (const trip of validTrips) {
     const periodDays = [];
     const clippedStart = maxDate(trip.arrival, yearStart);
-    const clippedEnd = minDate(trip.departure, yearEnd);
+    const clippedEnd = trip.open ? minDate(trip.departure || trip.last, trip.last) : minDate(trip.departure, yearEnd);
 
     for (const date of eachDate(clippedStart, clippedEnd)) {
       const dateKey = formatDate(date);
       let counts = false;
       const isArrivalDay = dateKey === formatDate(trip.arrival);
-      const isDepartureDay = dateKey === formatDate(trip.departure);
-      const isSameDayArrivalDeparture = formatDate(trip.arrival) === formatDate(trip.departure);
+      const isDepartureDay = Boolean(trip.departure) && dateKey === formatDate(trip.departure);
+      const isSameDayArrivalDeparture = Boolean(trip.departure) && formatDate(trip.arrival) === formatDate(trip.departure);
 
       if (trip.day_type === "transit") {
         transitDays.push({
@@ -475,6 +507,7 @@ function calculateCyprusResidency(input) {
       day_type: trip.day_type,
       counted_days: periodDays.length,
       comment: trip.comment,
+      ...openInfo(trip),
     });
   }
 
@@ -606,6 +639,7 @@ function calculateCyprusResidency(input) {
       counted_days: countedDaysByTrip[t.index] ?? 0,
       comment: t.comment,
       valid: t.valid,
+      ...openInfo(t),
     })),
     disclaimer:
       "Это расчётный помощник и чек-лист. Он не является юридическим или налоговым заключением.",
@@ -752,9 +786,11 @@ if (typeof window !== "undefined") {
     compareTripsByDate,
     mergeAdjacentTrips,
     tryMergeTrips,
+    cyprusToday,
+    isOpenTicket,
   };
 }
 // Also export for Node-based tests
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { calculateCyprusResidency, SAMPLES, sortTripsByDate, compareTripsByDate, mergeAdjacentTrips, tryMergeTrips, assessNonDom, normalizeCountry };
+  module.exports = { calculateCyprusResidency, SAMPLES, sortTripsByDate, compareTripsByDate, mergeAdjacentTrips, tryMergeTrips, assessNonDom, normalizeCountry, cyprusToday, isOpenTicket };
 }

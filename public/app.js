@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  const { calculateCyprusResidency, SAMPLES, sortTripsByDate, compareTripsByDate, mergeAdjacentTrips, tryMergeTrips } = window.CyprusCalc;
+  const { calculateCyprusResidency, SAMPLES, sortTripsByDate, compareTripsByDate, mergeAdjacentTrips, tryMergeTrips, cyprusToday } = window.CyprusCalc;
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => document.querySelectorAll(sel);
@@ -73,8 +73,8 @@
       badge.className = "ticket-badge";
       badge.textContent = "из билета";
       tr.querySelector("td").appendChild(badge);
-      if (/дата ориентировочная$/.test(trip.comment || "")) {
-        badge.after(Object.assign(document.createElement("small"), { className: "ticket-approx", textContent: "выезд ориентировочно" }));
+      if (!trip.date_departure) {
+        badge.after(Object.assign(document.createElement("small"), { className: "ticket-approx", textContent: "выезд: билета пока нет" }));
       }
     }
     tr.querySelector(".remove-trip").addEventListener("click", () => {
@@ -291,10 +291,21 @@
     // Sort and join the table first so the rendered rows line up with result.trip_index.
     tidyTripRowsInDom();
     const payload = buildPayload();
-    const result = calculateCyprusResidency(payload);
+    const result = calculateCyprusResidency({ ...payload, today: cyprusToday() });
     currentResult = result;
     render(result);
   }
+
+  // How far a stay without a departure ticket is counted; an ordinary departure date otherwise.
+  const ruDate = (d) => String(d).split("-").reverse().join(".");
+  const OPEN_LABELS = {
+    today: (t) => `по сегодня (${ruDate(t.counted_to)}), билета на выезд нет`,
+    next: (t) => `до следующей строки (${ruDate(t.counted_to)}), билета на выезд нет`,
+    year_end: (t) => `по конец года (${ruDate(t.counted_to)}), билета на выезд нет`,
+    future: () => "ещё не началось, билета на выезд нет",
+  };
+  const departureText = (t) => (t.open_until ? OPEN_LABELS[t.open_until](t) : t.date_departure);
+  const countedToday = (country) => country.periods.some((t) => t.open_until === "today" && t.counted_days);
 
   // Map warning/error type → Russian human description
   const WARNING_LABELS = {
@@ -428,7 +439,8 @@
     const sub = result.cyprus_days >= 60
       ? `≥ 60 дн. — условие выполнено`
       : `до 60 дн. не хватает ${60 - result.cyprus_days}`;
-    $("[data-testid=kpi-cyprus-days-sub]").textContent = sub;
+    const cyprus = result.country_day_breakdown.find((c) => c.country === "Cyprus");
+    $("[data-testid=kpi-cyprus-days-sub]").textContent = cyprus && countedToday(cyprus) ? `по сегодня · ${sub}` : sub;
 
     $("[data-testid=kpi-cyprus-60]").textContent = result.cyprus_days_at_least_60;
     $("[data-testid=kpi-cyprus-183]").textContent = result.cyprus_days_over_183;
@@ -472,7 +484,7 @@
           ? "<span class='periods-list'>—</span>"
           : `<ul class="periods-list periods-list-nested">
               ${entry.periods.map((p) =>
-                `<li>${escapeHtml(p.date_arrival)} → ${escapeHtml(p.date_departure)} · ${dayTypeLabel(p.day_type)} · <strong>${p.counted_days}</strong>&nbsp;дн.${p.comment ? ` · ${escapeHtml(p.comment)}` : ""}</li>`
+                `<li>${escapeHtml(p.date_arrival)} → ${escapeHtml(departureText(p))} · ${dayTypeLabel(p.day_type)} · <strong>${p.counted_days}</strong>&nbsp;дн.${p.comment ? ` · ${escapeHtml(p.comment)}` : ""}</li>`
               ).join("")}
             </ul>`;
         tr.innerHTML = `
@@ -548,7 +560,7 @@
       if (!cell) return;
       const trip = byIndex.get(index);
       const days = trip?.valid ? trip.counted_days : 0;
-      cell.textContent = trip?.valid ? `${days} дн.` : "ошибка";
+      cell.textContent = trip?.valid ? `${days} дн.${trip.open_until === "today" && days ? " по сегодня" : ""}` : "ошибка";
       cell.classList.remove("is-zero", "is-positive", "is-invalid");
       cell.classList.add(trip?.valid ? (days > 0 ? "is-positive" : "is-zero") : "is-invalid");
     });
@@ -568,7 +580,7 @@
     }
     chips.innerHTML = result.country_day_breakdown.map((entry) => {
       const cls = entry.country === "Cyprus" ? "country-chip cyprus" : entry.days > 183 ? "country-chip risk" : "country-chip";
-      return `<span class="${cls}" data-testid="inline-country-${escapeAttr(entry.country)}"><b>${escapeHtml(entry.country)}</b><span>${entry.days} дн.</span></span>`;
+      return `<span class="${cls}" data-testid="inline-country-${escapeAttr(entry.country)}"><b>${escapeHtml(entry.country)}</b><span>${entry.days} дн.${countedToday(entry) ? " по сегодня" : ""}</span></span>`;
     }).join("");
   }
 
@@ -592,7 +604,7 @@
     lines.push("Это расчётный помощник и чек-лист. Отчёт не является юридическим или налоговым заключением и не заменяет консультацию квалифицированного налогового консультанта.");
     lines.push("");
     lines.push("Итог расчёта:");
-    lines.push(`- Дней на Кипре: ${result.cyprus_days}`);
+    lines.push(`- Дней на Кипре: ${result.cyprus_days}${result.country_day_breakdown.some((c) => c.country === "Cyprus" && countedToday(c)) ? " по сегодня" : ""}`);
     lines.push(`- Минимум 60 дней на Кипре выполнен: ${result.cyprus_days_at_least_60}`);
     lines.push(`- Более 183 дней на Кипре: ${result.cyprus_days_over_183}`);
     lines.push(`- Есть другая страна с более чем 183 днями: ${result.any_other_country_days_over_183}`);
@@ -628,7 +640,7 @@
       lines.push("- Нет введённых поездок.");
     } else {
       for (const trip of result.trips_table) {
-        lines.push(`- ${trip.trip_index + 1}. ${trip.country || "?"}: ${trip.date_arrival || "?"} -> ${trip.date_departure || "?"}, тип: ${dayTypeLabel(trip.day_type)}, валидно: ${trip.valid ? "да" : "нет"}${trip.comment ? `, комментарий: ${trip.comment}` : ""}`);
+        lines.push(`- ${trip.trip_index + 1}. ${trip.country || "?"}: ${trip.date_arrival || "?"} -> ${departureText(trip) || "?"}, тип: ${dayTypeLabel(trip.day_type)}, валидно: ${trip.valid ? "да" : "нет"}${trip.comment ? `, комментарий: ${trip.comment}` : ""}`);
       }
     }
     lines.push("");
@@ -637,9 +649,9 @@
       lines.push("- Нет рассчитанных стран.");
     } else {
       for (const entry of result.country_day_breakdown) {
-        lines.push(`- ${entry.country}: ${entry.days} дн.`);
+        lines.push(`- ${entry.country}: ${entry.days} дн.${countedToday(entry) ? " по сегодня" : ""}`);
         for (const period of entry.periods) {
-          lines.push(`  * ${period.date_arrival} -> ${period.date_departure}, ${dayTypeLabel(period.day_type)}, засчитано ${period.counted_days} дн.${period.comment ? `, ${period.comment}` : ""}`);
+          lines.push(`  * ${period.date_arrival} -> ${departureText(period)}, ${dayTypeLabel(period.day_type)}, засчитано ${period.counted_days} дн.${period.comment ? `, ${period.comment}` : ""}`);
         }
       }
     }
@@ -1178,7 +1190,10 @@
   }
 
   async function readTickets(year) {
-    const years = [year - 2, year - 1, year, year + 1, year + 2];
+    // A stay without a departure ticket may have begun long ago, and its return may be bought only now.
+    const open = getTripsFromUI().filter((t) => t.source === "ticket" && !t.date_departure).map((t) => Number(t.date_arrival.slice(0, 4)));
+    const from = Math.min(year - 2, ...open), to = open.length ? Math.max(year + 2, Number(cyprusToday().slice(0, 4)) + 1) : year + 2;
+    const years = Array.from({ length: to - from + 1 }, (_, i) => from + i);
     const answers = await Promise.all(years.map(async (y) => {
       let res;
       try {
@@ -1213,18 +1228,18 @@
 
   async function syncTickets() {
     if (!ticketsHere) return;
-    const run = ++ticketRun, year = loadedYear;
+    const run = ++ticketRun, year = loadedYear, today = cyprusToday();
     const current = () => run === ticketRun && autosaveArmed && loadedYear === year && getTaxYear() === year;
     let built;
     try {
-      built = Tickets.buildStays(await readTickets(year));
+      built = Tickets.buildStays(await readTickets(year), today);
     } catch (err) {
       if (current()) renderTickets({ error: `Билеты не прочитаны: ${err.message}. Журнал не изменён.` });
       return;
     }
     await tableFree();
     if (!current()) return;
-    const result = Tickets.reconcile(getTripsFromUI(), ticketState, built, year);
+    const result = Tickets.reconcile(getTripsFromUI(), ticketState, built, year, today);
     if (result.ops.length) {
       ticketState = Tickets.remember(ticketState, result, new Date().toISOString());
       showTrips(result.trips);
@@ -1237,7 +1252,7 @@
     const root = buildPayload(), skip = ticketState.skip || {}, other = [];
     for (const y of [year - 1, year + 1]) {
       try {
-        if (await syncOtherYear(y, built, root, skip)) other.push(`Журнал ${y} тоже обновлён по билетам.`);
+        if (await syncOtherYear(y, built, root, skip, today)) other.push(`Журнал ${y} тоже обновлён по билетам.`);
       } catch (err) {
         other.push(`Журнал ${y} по билетам не обновлён: ${err.message}.`);
       }
@@ -1250,15 +1265,15 @@
 
   // A stay over New Year belongs to both lists, with its full dates. The neighbouring list is read, compared and
   // written only when something changed; what needs a decision waits until that year is opened.
-  async function syncOtherYear(year, built, root, skip) {
+  async function syncOtherYear(year, built, root, skip, today) {
     const res = await fetch(`/cyprus-denis/api/default-draft?tax_year=${year}`, { headers: { "Accept": "application/json" } });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error("список не прочитан");
-    if (!data.found && !built.stays.some((s) => Tickets.touches(s.arrival, s.departure, year))) return false;
-    const payload = data.found ? data.payload : { ...root, tax_year: year, trips: root.trips.filter((t) => Tickets.inYear(t, year)), tickets: undefined };
+    if (!data.found && !built.stays.some((s) => Tickets.touches(s.arrival, s.departure, year, today))) return false;
+    const payload = data.found ? data.payload : { ...root, tax_year: year, trips: root.trips.filter((t) => Tickets.inYear(t, year, today)), tickets: undefined };
     if (!payload || !Array.isArray(payload.trips || [])) throw new Error("список не распознан");
     const state = payload.tickets || {};
-    const result = Tickets.reconcile(payload.trips, { ...state, skip: { ...skip, ...state.skip } }, built, year);
+    const result = Tickets.reconcile(payload.trips, { ...state, skip: { ...skip, ...state.skip } }, built, year, today);
     if (!result.ops.length && (data.found || !payload.trips.length)) return false;
     const next = { ...payload, trips: result.trips }, tickets = Tickets.remember(state, result, new Date().toISOString());
     if (Object.keys(tickets).length) next.tickets = tickets;
@@ -1285,13 +1300,12 @@
     panel.toggleAttribute("hidden", !(error || message || last || notes.length || conflicts.length));
   }
 
-  const rowText = (t) => `${t.trip_country} ${[t.date_arrival, t.date_departure].map((d) => d.split("-").reverse().join(".") || "?").join(" – ")}`;
   function conflictNode(c) {
     const box = document.createElement("div"), text = document.createElement("p"), result = document.createElement("small");
     box.className = "ticket-conflict";
     box.setAttribute("data-testid", "ticket-conflict");
     text.textContent = c.text;
-    result.textContent = `Если взять из билета, будет: ${c.after.map(rowText).join("; ")}.`;
+    result.textContent = `Если взять из билета, будет: ${c.after.map(Tickets.label).join("; ")}.`;
     box.append(text, result);
     for (const [label, take] of [["Взять из билета", true], ["Оставить", false]]) {
       const btn = document.createElement("button");

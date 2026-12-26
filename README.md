@@ -500,8 +500,13 @@ Under `/cyprus-denis` (and only there) the page reads
 journal by itself, through the normal autosave with its archive.
 
 - A stay runs from the arrival to the next departure from the country, in local
-  dates. A stop under 24 hours is a connection. Without a return ticket the end
-  of the event is used and the comment says the date is approximate.
+  dates. A stop under 24 hours is a connection. Without the next
+  ticket the departure stays empty, and appears when that ticket is entered.
+- Such an open row is counted from the arrival through today (date in Cyprus,
+  `today` in the input of the calculation), but not beyond the tax year or the
+  arrival of the next row. It is in the journal of the arrival year and of every
+  following year that has already begun. A row written by hand with an empty
+  departure is still incomplete.
 - The country comes only from `airports.js`. An unknown or disputed code, a broken
   chain or incomplete dates give a remark instead of a guess.
 - Such rows have `source: "ticket"`, `source_id` (event, flight, route) and

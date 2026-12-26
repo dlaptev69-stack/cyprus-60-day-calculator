@@ -3,13 +3,13 @@
 (function (root) {
 "use strict";
 const node = typeof module !== "undefined" && module.exports;
-const { normalizeCountry, sortTripsByDate } = node ? require("./calc.js") : root.CyprusCalc;
+const { normalizeCountry, sortTripsByDate, cyprusToday, isOpenTicket } = node ? require("./calc.js") : root.CyprusCalc;
 const lookup = node ? require("./airports.js").airportCountry : root.CyprusAirports.airportCountry;
 
 const LAYOVER = 24 * 60; // minutes; a shorter stop between two flights is not a stay
 const JOIN_DAYS = 7;
-const NO_RETURN = "обратного билета нет, дата ориентировочная";
-const NO_NEXT = "следующего билета нет, дата ориентировочная";
+const NO_RETURN = "обратного билета нет";
+const NO_NEXT = "следующего билета нет";
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const isDate = (s) => typeof s === "string" && DATE.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
 const minutes = (s) => {
@@ -55,7 +55,8 @@ function inOrder(legs) {
 }
 
 // Returns {stays, notes, held, incomplete}. held: ids that could not be worked out, their saved rows stay as they are.
-function buildStays(trips, countryOf = lookup) {
+// A stay without the next ticket is open: its departure is an empty string until that ticket appears.
+function buildStays(trips, today = cyprusToday(), countryOf = lookup) {
   const notes = [], held = new Set(), legs = [], seen = new Set();
   let incomplete = false;
   for (const t of trips) {
@@ -110,17 +111,17 @@ function buildStays(trips, countryOf = lookup) {
       if (lost) { held.add(entry.id); notes.push(`${route}: рейс ${lost.no} отменён, пересадка осталась без продолжения.`); continue; }
       if (next && next.a === null) { held.add(entry.id); continue; }
       if (next) notes.push(`${route}: цепочка разорвана, следующий вылет ${next.no} уже из другой страны (${next.a}). Не хватает рейса.`);
-      const end = entry.trip.end;
-      if (end < arrived || (next && end > day(next.dep))) {
+      // The next flight has already left from another country: the stay ended before it, nobody knows when.
+      if (next && day(next.dep) <= today) {
         held.add(entry.id);
-        notes.push(`${route}: дату выезда определить нельзя, период не добавлен.`);
+        notes.push(`${route}: дату выезда определить нельзя, период по билету не добавлен.`);
         continue;
       }
       // Back where the event began: the next ticket is not a return.
       const first = live.find((l) => l.trip === entry.trip);
       stay.back = Boolean(first && first !== entry && first.a === entry.b);
       stay.open = true;
-      stay.departure = end;
+      stay.departure = "";
       stay.comment = `рейс ${entry.no}; ${stay.back ? NO_NEXT : NO_RETURN}`;
       stay.sig = [stay.arrival, left, "-"].join("|");
     }
@@ -138,12 +139,16 @@ const plain = (r) => {
   return isTicket(r) ? { ...row, source: "ticket", source_id: r.source_id, source_sig: r.source_sig || "" } : row;
 };
 const key = (r) => JSON.stringify(plain(r));
-const valid = (r) => isDate(r.date_arrival) && isDate(r.date_departure) && r.date_departure >= r.date_arrival;
-const label = (r) => `${r.trip_country} ${ru(r.date_arrival || "") || "?"} – ${ru(r.date_departure || "") || "?"}`;
-const touches = (from, to, year) => from <= `${year}-12-31` && to >= `${year}-01-01`;
-const inYear = (r, year) => valid(r) && touches(r.date_arrival, r.date_departure, year);
+const valid = (r) => isDate(r.date_arrival) && (isOpenTicket(r) || (isDate(r.date_departure) && r.date_departure >= r.date_arrival));
+const label = (r) => (isOpenTicket(r) ? `${r.trip_country} с ${ru(r.date_arrival)}, билета на выезд нет`
+  : `${r.trip_country} ${ru(r.date_arrival || "") || "?"} – ${ru(r.date_departure || "") || "?"}`);
+// An open stay (no departure) belongs to the year of arrival and to every following year that has already begun.
+const touches = (from, to, year, today = cyprusToday()) => from <= `${year}-12-31` &&
+  (to ? to >= `${year}-01-01` : Number(from.slice(0, 4)) === year || year <= Number(today.slice(0, 4)));
+const inYear = (r, year, today) => valid(r) && touches(r.date_arrival, r.date_departure, year, today);
 // More than the shared day of departure and arrival.
-const overlaps = (r, s) => valid(r) && (r.date_arrival < s.departure && r.date_departure > s.arrival);
+// An open stay takes only the row that covers its arrival: rows that begin later end it by themselves.
+const overlaps = (r, s) => valid(r) && r.date_departure > s.arrival && (s.open ? r.date_arrival <= s.arrival : r.date_arrival < s.departure);
 
 // Cuts the days of the stay out of a manual row: the row keeps what lies before and after. The same country a few
 // days off is the same stay with other dates, the ticket replaces it as a whole.
@@ -151,18 +156,18 @@ function cut(r, s) {
   const parts = [], own = same(r.trip_country, s.country), near = (a, b) => own && days(a, b) <= JOIN_DAYS;
   const until = same(r.trip_country, s.from) && r.date_arrival <= s.left ? s.left : s.arrival;
   if (r.date_arrival < s.arrival && !near(r.date_arrival, s.arrival)) parts.push({ ...r, date_departure: until });
-  if (r.date_departure > s.departure && !near(s.departure, r.date_departure)) parts.push({ ...r, date_arrival: s.departure });
+  if (!s.open && r.date_departure > s.departure && !near(s.departure, r.date_departure)) parts.push({ ...r, date_arrival: s.departure });
   return parts;
 }
 
 // Compares the journal of one year with the stays. Nothing written by hand is changed here: such cases come back as
 // conflicts, each with ready `before` and `after` rows for the button «взять из билета».
 // state.skip: id -> flight dates at the moment Denis deleted, edited or kept the row; it holds until they change.
-function reconcile(trips, state, built, year) {
+function reconcile(trips, state, built, year, today = cyprusToday()) {
   let rows = (trips || []).map((r) => ({ ...r }));
   const skip = (state && state.skip) || {}, ops = [], conflicts = [], count = { added: 0, updated: 0, removed: 0 };
   if (built.incomplete) return { trips: rows, ops, conflicts, ...count };
-  const stays = built.stays.filter((s) => touches(s.arrival, s.departure, year));
+  const stays = built.stays.filter((s) => touches(s.arrival, s.departure, year, today));
   const swap = (before, after) => {
     const gone = before.map(key);
     rows = rows.filter((r) => { const i = gone.indexOf(key(r)); if (i >= 0) gone.splice(i, 1); return i < 0; }).concat(after);
@@ -180,15 +185,17 @@ function reconcile(trips, state, built, year) {
     if (skip[s.id] === s.sig) continue;
     const manual = rows.filter((r) => !isTicket(r));
     const start = manual.find((r) => same(r.trip_country, s.country) && r.date_arrival === s.arrival);
-    if (start && start.date_departure === s.departure && !now) continue;
+    if (start && s.departure && start.date_departure === s.departure && !now) continue;
     // Already home, no next ticket yet: the row written by hand knows more than the end of the event.
     if (start && s.back && !now) continue;
     const hit = manual.filter((r) => r === start || overlaps(r, s));
+    // The stay written by hand is already over: a ticket without a return knows less than it does.
+    if (s.open && !now && hit.length && hit.every((r) => valid(r) && same(r.trip_country, s.country) && r.date_departure < today)) continue;
     if (hit.length) {
       const after = [...hit.flatMap((r) => (r === start ? [] : cut(r, s))), next];
       conflicts.push({ kind: start ? "departure" : "overlap", id: s.id, sig: s.sig, skip: mark, before: [...hit, ...(now ? [now] : [])].map(plain), after: after.map(plain),
         text: start
-          ? `${s.country}, прилёт ${ru(s.arrival)}: в журнале выезд ${ru(start.date_departure || "") || "не указан"}, по билету ${ru(s.departure)}${s.open ? " (обратного билета нет, дата ориентировочная)" : ""}.`
+          ? `${s.country}, прилёт ${ru(s.arrival)}: в журнале выезд ${ru(start.date_departure || "") || "не указан"}, ${s.open ? (s.back ? NO_NEXT : NO_RETURN) : `по билету ${ru(s.departure)}`}.`
           : `По билету ${label(next)}, а эти дни в журнале заняты строкой ${hit.map(label).join("; ")}.` });
       continue;
     }
@@ -200,6 +207,7 @@ function reconcile(trips, state, built, year) {
     const id = `join:${s.id}`, prev = sortTripsByDate(rows.filter((r) => valid(r) && !(isTicket(r) && r.source_id === s.id) && r.date_arrival <= s.left)).pop();
     if (!prev || isTicket(prev) || skip[id] === s.sig || !same(prev.trip_country, s.from)) continue;
     if (prev.date_departure >= s.left || days(prev.date_departure, s.left) > JOIN_DAYS) continue;
+    if (conflicts.some((c) => c.before.some((r) => key(r) === key(prev)))) continue; // one question about one row
     conflicts.push({ kind: "join", id, sig: s.sig, skip: { [id]: s.sig }, before: [plain(prev)], after: [plain({ ...prev, date_departure: s.left })],
       text: `Строка ${label(prev)} кончается раньше вылета по билету ${ru(s.left)}, дни между ними не посчитаны.` });
   }
@@ -235,6 +243,6 @@ function remember(state, result, at) {
   return { skip: { ...((state && state.skip) || {}) }, last: { at, added: result.added, updated: result.updated, removed: result.removed, ops: result.ops } };
 }
 
-const api = { readFeed, buildStays, reconcile, replaceRows, undo, remember, isTicket, inYear, touches, plain };
+const api = { readFeed, buildStays, reconcile, replaceRows, undo, remember, isTicket, label, inYear, touches, plain };
 if (node) module.exports = api; else root.CyprusTickets = api;
 })(typeof window !== "undefined" ? window : globalThis);
