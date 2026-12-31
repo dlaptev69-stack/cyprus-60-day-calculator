@@ -90,7 +90,7 @@ const DEFAULT_WORKSPACE_ENV_SET =
 const APP_ACCESS_PASSWORD = (process.env.APP_ACCESS_PASSWORD || "").trim();
 const PASSWORD_ENABLED = APP_ACCESS_PASSWORD.length > 0;
 const SESSION_COOKIE = "cyprus60_session";
-const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
 const LOGIN_RATE_LIMIT_MAX = Number(process.env.LOGIN_RATE_LIMIT_MAX) || 10;
 const LOGIN_RATE_LIMIT_WINDOW_MS = Number(process.env.LOGIN_RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000;
 

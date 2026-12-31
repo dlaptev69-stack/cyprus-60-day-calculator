@@ -350,6 +350,15 @@ async function phasePassword() {
       headers: { Authorization: `Bearer ${login.token}` },
     }).then(json);
     check("the session token also works as a bearer header", viaBearer.found === true);
+    check("the sign-in lasts 180 days", /Max-Age=15552000/i.test(setCookie), setCookie);
+    const agedStatus = async (days) => {
+      const t = Date.now() - days * 86400000;
+      const mac = require("crypto").createHmac("sha256", PASSWORD).update(`cyprus60-session|v1|${t}`).digest("hex");
+      const r = await fetch(`${base}/api/default-draft?tax_year=${YEAR}`, { headers: { Authorization: `Bearer v1.${t}.${mac}` } });
+      return r.status;
+    };
+    check("a 179-day session still works", (await agedStatus(179)) !== 401);
+    check("a 181-day session is refused", (await agedStatus(181)) === 401);
 
     const forged = await fetch(`${base}/api/default-draft?tax_year=${YEAR}`, {
       headers: { Cookie: "cyprus60_session=v1.9999999999999.deadbeef" },
