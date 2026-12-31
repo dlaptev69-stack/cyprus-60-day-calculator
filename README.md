@@ -79,7 +79,7 @@ read or written. When it is set:
   frontend or in the cookie.
 - The session token is a stateless HMAC keyed by the password, so sessions
   survive redeploys and **changing the password invalidates every existing
-  session**. Sessions expire after 30 days.
+  session**. Sessions expire after 180 days.
 - Login attempts are rate-limited separately from the rest of the API
   (`LOGIN_RATE_LIMIT_MAX`, default 10 per 15 minutes, successful logins not
   counted).
